@@ -79,13 +79,17 @@ impl LocalKey {
             NetworkKind::Main
         };
         let mut master = Xpriv::new_master(kind, seed).map_err(|e| format!("seed: {e}"))?;
-        let path =
-            DerivationPath::from_str(path).map_err(|_| "derivation path malformed".to_string())?;
-        let mut child = master
-            .derive_priv(secp, &path)
-            .map_err(|e| format!("derivation: {e}"))?;
-        let secret = child.private_key;
+        let path = match DerivationPath::from_str(path) {
+            Ok(p) => p,
+            Err(_) => {
+                master.private_key.non_secure_erase();
+                return Err("derivation path malformed".to_string());
+            }
+        };
+        let child_res = master.derive_priv(secp, &path);
         master.private_key.non_secure_erase();
+        let mut child = child_res.map_err(|e| format!("derivation: {e}"))?;
+        let secret = child.private_key;
         child.private_key.non_secure_erase();
         let public = secret.public_key(secp);
         let compressed = CompressedPublicKey(public);
@@ -324,20 +328,17 @@ fn parse_network(label: &str) -> R<Network> {
 impl KeyBackend for HandleKeys {
     fn new_mnemonic(&mut self, network: &str) -> R<String> {
         parse_network(network)?;
-        let mut entropy = [0u8; 16];
-        getrandom::fill(&mut entropy).map_err(|e| format!("entropy unavailable: {e}"))?;
-        let phrase = generate_mnemonic(&entropy);
-        entropy.fill(0);
-        phrase.map_err(|e| e.to_string())
+        let mut entropy = zeroize::Zeroizing::new([0u8; 16]);
+        getrandom::fill(&mut *entropy).map_err(|e| format!("entropy unavailable: {e}"))?;
+        generate_mnemonic(&entropy).map_err(|e| e.to_string())
     }
 
     fn key_pair(&mut self, network: &str, mnemonic: &str, path: &str) -> CallResult {
         let net = parse_network(network)?;
         let phrase = ImportedMnemonic::parse_phrase(mnemonic).map_err(|e| e.to_string())?;
-        let mut seed = phrase.to_seed();
-        let key = LocalKey::derive(&self.secp, net, &seed, path);
-        seed.fill(0);
-        let key = key?;
+        let seed = zeroize::Zeroizing::new(phrase.to_seed());
+        let key = LocalKey::derive(&self.secp, net, &seed, path)?;
+        drop(seed);
         let (address, pubkey) = (key.address().to_string(), key.pubkey_hex());
         let handle = self.table.borrow_mut().insert(key)?;
         Ok(json!({ "address": address, "pubkey": pubkey, "privkey": "", "wif": handle }))

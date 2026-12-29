@@ -41,6 +41,12 @@ fn rpc_endpoint_defaults_are_the_legacy_ports() {
     assert_eq!(rpc_endpoint(&m, true), Err(CfgError::BadPort));
     let m = parse_conf("rpcuser=u\nrpcpassword=p\nrpchost=example.org");
     assert_eq!(rpc_endpoint(&m, true), Err(CfgError::HostNotAllowed));
+    let m = parse_conf("rpcuser=u\nrpcpassword=p\nrpcport=0");
+    assert_eq!(rpc_endpoint(&m, true), Err(CfgError::BadPort));
+    let ep = rpc_endpoint(&parse_conf("rpcuser=u\nrpcpassword=secret-pw"), true).unwrap();
+    assert!(!format!("{ep:?}").contains("secret-pw"));
+    let nc = validate_new_config("u", "secret-pw", 19332, None).unwrap();
+    assert!(!format!("{nc:?}").contains("secret-pw"));
     assert_eq!(
         rpc_endpoint(&parse_conf("rpcpassword=p"), true),
         Err(CfgError::Missing("rpcuser"))
@@ -128,6 +134,13 @@ fn endpoint_validation() {
         "file:///etc/passwd",
         "https://ob.example/a b",
         "https:///path",
+        "http://[::1]evil.example/x",
+        "http://[::1]:0/x",
+        "http://[::1]:bad/x",
+        "https://ob.example:0",
+        "https://ob.example:0443",
+        "https://ob.example:bad",
+        "https://ob.example:8443:8443",
     ] {
         assert!(validate_endpoint(bad, &allow).is_err(), "{bad}");
     }

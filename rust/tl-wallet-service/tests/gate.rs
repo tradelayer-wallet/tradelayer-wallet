@@ -69,6 +69,13 @@ fn repaired_unauthenticated_requests_are_refused() {
         ..good()
     };
     assert_eq!(gate().check(&m), Err(Deny::BadToken));
+    // Regression: length XOR must not truncate to u8 (64 + 256 == 320 bytes).
+    let long_256 = format!("{TOKEN_HEX}{}", "0".repeat(256));
+    let m = RequestMeta {
+        token: Some(long_256.leak()),
+        ..good()
+    };
+    assert_eq!(gate().check(&m), Err(Deny::BadToken));
 }
 
 #[test]
@@ -146,6 +153,7 @@ fn node_wallet_signing_is_reachable_only_through_the_guarded_routes() {
     assert_eq!(g.check_rpc("getaddressinfo", 1), Ok(()));
     // signing and key export never go through the page-facing RPC proxy
     for bad in [
+        "signrawtransaction",
         "signrawtransactionwithwallet",
         "signrawtransactionwithkey",
         "walletprocesspsbt",

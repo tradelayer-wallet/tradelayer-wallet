@@ -120,8 +120,7 @@ impl std::fmt::Debug for Token {
 
 impl Drop for Token {
     fn drop(&mut self) {
-        let mut b = std::mem::take(&mut self.0).into_bytes();
-        b.fill(0);
+        zeroize::Zeroize::zeroize(&mut self.0);
     }
 }
 
@@ -889,10 +888,21 @@ fn login(hub: &AuthHub, base: &str, network: &str, address: &str) -> Result<(Tok
         .and_then(Value::as_str)
         .filter(|n| !n.is_empty())
         .ok_or("the challenge has no nonce")?;
-    if message.is_empty()
+    const CHALLENGE_PREFIX: &str = "TradeLayer session authentication\n";
+    let nonce_ok = nonce.len() >= 16
+        && nonce.len() <= 128
+        && nonce
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    let nonce_line = format!("nonce={nonce}");
+    if !nonce_ok
+        || message.is_empty()
         || message.len() > MAX_CHALLENGE_BYTES
-        || message.contains('\0')
-        || !message.contains(nonce)
+        || !message.starts_with(CHALLENGE_PREFIX)
+        || !message
+            .bytes()
+            .all(|b| b == b'\n' || (0x20..=0x7e).contains(&b))
+        || !message.lines().any(|l| l == nonce_line)
     {
         return Err("the challenge is malformed".into());
     }
@@ -925,11 +935,22 @@ fn login(hub: &AuthHub, base: &str, network: &str, address: &str) -> Result<(Tok
     Ok((Token::new(token.to_string()), expires_at))
 }
 
-/// Remove token fields from a server message before the UI sees it.
+/// Remove token fields recursively from a server message before the UI sees it.
 pub fn scrub_tokens(v: &mut Value) {
-    if let Value::Object(o) = v {
-        o.remove("token");
-        o.remove("sessionToken");
+    match v {
+        Value::Object(o) => {
+            o.remove("token");
+            o.remove("sessionToken");
+            for val in o.values_mut() {
+                scrub_tokens(val);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                scrub_tokens(item);
+            }
+        }
+        _ => {}
     }
 }
 

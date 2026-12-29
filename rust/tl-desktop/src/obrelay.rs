@@ -1136,9 +1136,12 @@ fn run_actions(
         match a {
             Action::Forward { name, payload } => send_ui(shared, ws, &name, payload.as_ref())?,
             Action::SendAuth { token } => {
-                let frame = json!({"event": "auth", "token": token.expose()}).to_string();
-                ws.send(Message::text(frame))
-                    .map_err(|e| ws_error_message(&e))?;
+                let mut frame = json!({"event": "auth", "token": token.expose()}).to_string();
+                let res = ws
+                    .send(Message::text(frame.as_str()))
+                    .map_err(|e| ws_error_message(&e));
+                zeroize::Zeroize::zeroize(&mut frame);
+                res?;
             }
             Action::FailUi { message } => {
                 shared.deliver(ObEvent::Relay {

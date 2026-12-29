@@ -505,7 +505,7 @@ fn utxos_from_scan(account: &Account, scan: &ScanResult) -> Result<(Vec<Utxo>, S
             return Err(CoreError::InvalidScan("utxo above tip"));
         }
         // Confirmations = tip - height + 1. A coinbase output is spendable from 100 on.
-        if u.coinbase && scan.height - u.height + 1 < COINBASE_MATURITY {
+        if u.coinbase && (scan.height - u.height).saturating_add(1) < COINBASE_MATURITY {
             immature = immature
                 .checked_add(utxo.value)
                 .map_err(|_| CoreError::InvalidScan("amount overflow"))?;

@@ -15,10 +15,13 @@ use bitcoin::consensus::{deserialize, serialize};
 use bitcoin::hex::{DisplayHex, FromHex};
 use bitcoin::psbt::Psbt;
 use bitcoin::script::Instruction;
-use bitcoin::{OutPoint, PublicKey, ScriptBuf, Transaction, TxOut, Txid};
+use bitcoin::sighash::EcdsaSighashType;
+use bitcoin::{OutPoint, PublicKey, ScriptBuf, Transaction, TxIn, TxOut, Txid};
+use std::collections::BTreeSet;
 use std::str::FromStr;
 
 pub const MAX_TX_HEX_CHARS: usize = 400_000;
+pub const MAX_INPUTS: usize = 256;
 pub const MAX_OUTPUTS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,7 +31,12 @@ pub enum PsbtError {
     BadTx,
     BadPsbt,
     NoInputs,
+    TooManyInputs,
     TooManyOutputs,
+    DuplicateInput,
+    BadSighashType(usize),
+    NonSegwitInput(usize),
+    UtxoMismatch(usize),
     /// Transaction spends an outpoint that is not among the supplied inputs.
     UnknownInput(String, u32),
     /// Supplied input amount differs from the chain view.
@@ -78,10 +86,62 @@ pub fn decode_tx(hex: &str) -> Result<Transaction, PsbtError> {
     if tx.input.is_empty() {
         return Err(PsbtError::NoInputs);
     }
+    if tx.input.len() > MAX_INPUTS {
+        return Err(PsbtError::TooManyInputs);
+    }
     if tx.output.len() > MAX_OUTPUTS {
         return Err(PsbtError::TooManyOutputs);
     }
     Ok(tx)
+}
+
+fn check_unique_inputs(tx: &Transaction) -> Result<(), PsbtError> {
+    let mut seen = BTreeSet::new();
+    for txin in &tx.input {
+        if !seen.insert(txin.previous_output) {
+            return Err(PsbtError::DuplicateInput);
+        }
+    }
+    Ok(())
+}
+
+fn validate_psbt_input<'a>(
+    txin: &TxIn,
+    pi: &'a bitcoin::psbt::Input,
+    i: usize,
+) -> Result<&'a TxOut, PsbtError> {
+    if let Some(t) = pi.sighash_type {
+        if t.ecdsa_hash_ty().ok() != Some(EcdsaSighashType::All) {
+            return Err(PsbtError::BadSighashType(i));
+        }
+    }
+    let w = pi
+        .witness_utxo
+        .as_ref()
+        .ok_or(PsbtError::MissingWitnessUtxo(i))?;
+    if let Some(prev) = &pi.non_witness_utxo {
+        if prev.compute_txid() != txin.previous_output.txid {
+            return Err(PsbtError::UtxoMismatch(i));
+        }
+        let out = prev
+            .output
+            .get(txin.previous_output.vout as usize)
+            .ok_or(PsbtError::UtxoMismatch(i))?;
+        if out != w {
+            return Err(PsbtError::UtxoMismatch(i));
+        }
+    } else {
+        let is_segwit = w.script_pubkey.is_witness_program()
+            || (w.script_pubkey.is_p2sh()
+                && pi.redeem_script.as_ref().is_some_and(|r| {
+                    r.is_witness_program()
+                        && ScriptBuf::new_p2sh(&r.script_hash()) == w.script_pubkey
+                }));
+        if !is_segwit {
+            return Err(PsbtError::NonSegwitInput(i));
+        }
+    }
+    Ok(w)
 }
 
 fn find_input<'a>(inputs: &'a [Utxo], op: &OutPoint) -> Option<&'a Utxo> {
@@ -160,6 +220,7 @@ pub fn guard_sign(
     max_fee: Amount,
 ) -> Result<Amount, PsbtError> {
     let tx = decode_tx(rawtx_hex)?;
+    check_unique_inputs(&tx)?;
     let mut total_in = Amount::ZERO;
     for txin in &tx.input {
         let u = find_input(inputs, &txin.previous_output).ok_or_else(|| {
@@ -207,16 +268,17 @@ pub fn check_trade_psbt(psbt_hex: &str, exp: &TradeTxExpectation) -> Result<(), 
     if tx.input.is_empty() {
         return Err(PsbtError::NoInputs);
     }
+    if tx.input.len() > MAX_INPUTS {
+        return Err(PsbtError::TooManyInputs);
+    }
     if tx.output.len() > MAX_OUTPUTS {
         return Err(PsbtError::TooManyOutputs);
     }
-    // Every input must carry its witness UTXO so the sighash amounts are explicit.
+    check_unique_inputs(tx)?;
+    // Every input must carry a verified SegWit UTXO (or matching non_witness_utxo) and SIGHASH_ALL.
     let mut total_in: u64 = 0;
     for (i, pi) in psbt.inputs.iter().enumerate() {
-        let w = pi
-            .witness_utxo
-            .as_ref()
-            .ok_or(PsbtError::MissingWitnessUtxo(i))?;
+        let w = validate_psbt_input(&tx.input[i], pi, i)?;
         total_in = total_in
             .checked_add(w.value.to_sat())
             .filter(|v| *v <= MAX_MONEY)
@@ -249,22 +311,25 @@ pub fn check_trade_psbt(psbt_hex: &str, exp: &TradeTxExpectation) -> Result<(), 
             max: exp.max_fee.sat(),
         });
     }
-    // Exactly one data carrier, with the expected prefix.
+    // Exactly one zero-value data carrier, with the expected prefix and no malformed instructions.
     let mut carriers = tx.output.iter().filter(|o| o.script_pubkey.is_op_return());
     let carrier = carriers.next().ok_or(PsbtError::PayloadMismatch)?;
-    if carriers.next().is_some() {
+    if carriers.next().is_some() || carrier.value.to_sat() != 0 {
         return Err(PsbtError::PayloadMismatch);
     }
-    let mut data: Option<Vec<u8>> = None;
-    for ins in carrier.script_pubkey.instructions().flatten() {
-        if let Instruction::PushBytes(p) = ins {
-            data = Some(p.as_bytes().to_vec());
-            break;
-        }
+    let mut ins = carrier.script_pubkey.instructions();
+    if !matches!(
+        ins.next(),
+        Some(Ok(Instruction::Op(bitcoin::opcodes::all::OP_RETURN)))
+    ) {
+        return Err(PsbtError::PayloadMismatch);
     }
-    match data {
-        Some(d) if d.starts_with(&exp.payload_prefix) => {}
+    let data = match ins.next() {
+        Some(Ok(Instruction::PushBytes(p))) => p.as_bytes().to_vec(),
         _ => return Err(PsbtError::PayloadMismatch),
+    };
+    if ins.any(|i| i.is_err()) || !data.starts_with(&exp.payload_prefix) {
+        return Err(PsbtError::PayloadMismatch);
     }
     let seller_script = script_from_hex(&exp.seller_script_pub_key)?;
     let paid: u64 = tx
@@ -289,8 +354,9 @@ pub fn parse_txid(s: &str) -> Result<Txid, PsbtError> {
     Txid::from_str(s).map_err(|_| PsbtError::BadHex)
 }
 
-/// Generic guard for `sign-psbt`: every input carries a witness UTXO whose value matches the
-/// chain view, outputs do not exceed inputs and the fee is at most `max_fee`.
+/// Generic guard for `sign-psbt`: every input carries a verified SegWit UTXO (or matching
+/// non_witness_utxo) whose value matches the chain view, outputs do not exceed inputs and the fee
+/// is at most `max_fee`.
 pub fn guard_psbt(
     psbt_hex: &str,
     view: &mut dyn UtxoView,
@@ -301,15 +367,16 @@ pub fn guard_psbt(
     if tx.input.is_empty() {
         return Err(PsbtError::NoInputs);
     }
+    if tx.input.len() > MAX_INPUTS {
+        return Err(PsbtError::TooManyInputs);
+    }
     if tx.output.len() > MAX_OUTPUTS {
         return Err(PsbtError::TooManyOutputs);
     }
+    check_unique_inputs(tx)?;
     let mut total_in = Amount::ZERO;
     for (i, txin) in tx.input.iter().enumerate() {
-        let w = psbt.inputs[i]
-            .witness_utxo
-            .as_ref()
-            .ok_or(PsbtError::MissingWitnessUtxo(i))?;
+        let w = validate_psbt_input(txin, &psbt.inputs[i], i)?;
         let claimed = Amount::from_sat(w.value.to_sat())?;
         let txid = txin.previous_output.txid.to_string();
         match view.amount_of(&txid, txin.previous_output.vout) {
@@ -332,5 +399,8 @@ pub fn guard_psbt(
 
 pub fn psbt_input_count(psbt_hex: &str) -> Result<usize, PsbtError> {
     let psbt = Psbt::deserialize(&hex_bytes(psbt_hex)?).map_err(|_| PsbtError::BadPsbt)?;
+    if psbt.unsigned_tx.input.len() > MAX_INPUTS {
+        return Err(PsbtError::TooManyInputs);
+    }
     Ok(psbt.unsigned_tx.input.len())
 }

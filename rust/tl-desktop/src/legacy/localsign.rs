@@ -77,7 +77,7 @@ pub fn sign_tx(secp: &Secp256k1<All>, key: &LocalKey, rawtx: &str, inputs: &[Utx
                     Vec::<u8>::from_hex(rs)
                         .map_err(|_| "input.redeemScript malformed".to_string())?,
                 );
-                parse_multisig(&ws).ok_or("input.redeemScript is not a multisig script")?;
+                parse_multisig_shape(&ws).ok_or("input.redeemScript is not a multisig script")?;
                 (ScriptBuf::new_p2wsh(&ws.wscript_hash()), Some(ws))
             }
             None => (key_program.clone(), None),
@@ -244,6 +244,9 @@ fn sign_input(secp: &Secp256k1<All>, psbt: &mut Psbt, i: usize, key: &LocalKey) 
             if !pubkey_in_script(&pubkey, ws) {
                 return Err("Can not sign for this input with the key".into());
             }
+            if parse_multisig_shape(ws).is_some() && parse_multisig(ws).is_none() {
+                return Err("duplicate or invalid pubkey in multisig script".into());
+            }
             cache
                 .p2wsh_signature_hash(i, ws, prevout.value, hash_type)
                 .map_err(|e| e.to_string())?
@@ -272,8 +275,8 @@ fn sign_input(secp: &Secp256k1<All>, psbt: &mut Psbt, i: usize, key: &LocalKey) 
 
 // ------------------------------------------------------------------ finalising
 
-/// `(m, pubkeys)` of a bare `OP_m <pubkeys> OP_n OP_CHECKMULTISIG` script (bitcoinjs `p2ms`).
-fn parse_multisig(script: &Script) -> Option<(usize, Vec<SecpPublicKey>)> {
+/// Structural `(m, pubkeys)` of a bare `OP_m <pubkeys> OP_n OP_CHECKMULTISIG` script.
+fn parse_multisig_shape(script: &Script) -> Option<(usize, Vec<SecpPublicKey>)> {
     let ins: Vec<Instruction> = script.instructions().collect::<Result<_, _>>().ok()?;
     let num = |i: &Instruction| match i {
         Instruction::Op(op) => {
@@ -293,12 +296,27 @@ fn parse_multisig(script: &Script) -> Option<(usize, Vec<SecpPublicKey>)> {
     for k in keys {
         match k {
             Instruction::PushBytes(p) => {
-                pubkeys.push(SecpPublicKey::from_slice(p.as_bytes()).ok()?)
+                if p.len() != 33 {
+                    return None;
+                }
+                pubkeys.push(SecpPublicKey::from_slice(p.as_bytes()).ok()?);
             }
             Instruction::Op(_) => return None,
         }
     }
-    (pubkeys.len() == n && m <= n && n >= 1).then_some((m, pubkeys))
+    (pubkeys.len() == n && m >= 1 && m <= n && n >= 1).then_some((m, pubkeys))
+}
+
+/// `(m, pubkeys)` of a bare `OP_m <pubkeys> OP_n OP_CHECKMULTISIG` script with pairwise-distinct
+/// compressed public keys.
+fn parse_multisig(script: &Script) -> Option<(usize, Vec<SecpPublicKey>)> {
+    let (m, pubkeys) = parse_multisig_shape(script)?;
+    for (idx, pk) in pubkeys.iter().enumerate() {
+        if pubkeys[idx + 1..].contains(pk) {
+            return None;
+        }
+    }
+    Some((m, pubkeys))
 }
 
 /// `finalizeAllInputs`: stops at the first input that cannot be finalised.
@@ -317,7 +335,53 @@ fn push_script(script: &Script) -> R<ScriptBuf> {
 
 fn finalize_input(psbt: &mut Psbt, i: usize) -> R<()> {
     let input = &psbt.inputs[i];
-    let prev_spk = input.witness_utxo.as_ref().map(|o| o.script_pubkey.clone());
+    let txin = &psbt.unsigned_tx.input[i];
+    let prev_spk = if let Some(o) = &input.witness_utxo {
+        Some(o.script_pubkey.clone())
+    } else if let Some(prev) = &input.non_witness_utxo {
+        if prev.compute_txid() != txin.previous_output.txid {
+            return Err("non_witness_utxo txid mismatch".into());
+        }
+        prev.output
+            .get(txin.previous_output.vout as usize)
+            .map(|o| o.script_pubkey.clone())
+    } else {
+        None
+    };
+    let spk = prev_spk.ok_or_else(|| format!("No script found for input #{i}"))?;
+    let can = || format!("Can not finalize input #{i}");
+    // Verify cryptographic script-hash bindings against the prevout scriptPubKey.
+    // Note: `sign_tx` builds a synthetic P2SH-wrapped PSBT where `witness_utxo.script_pubkey`
+    // is the witness program and `redeem_script` equals that same program.
+    if spk.is_p2sh() {
+        let rs = input.redeem_script.as_deref().ok_or_else(can)?;
+        check_hash160(&spk, rs)?;
+        if rs.is_p2wsh() {
+            let ws = input.witness_script.as_deref().ok_or_else(can)?;
+            check_sha256(rs, ws)?;
+        } else if input.witness_script.is_some() {
+            return Err(can());
+        }
+    } else if spk.is_p2wsh() {
+        let ws = input.witness_script.as_deref().ok_or_else(can)?;
+        check_sha256(&spk, ws)?;
+        if let Some(rs) = input.redeem_script.as_deref() {
+            if rs != spk.as_script() {
+                return Err("redeem script does not match the scriptPubKey".into());
+            }
+        }
+    } else if spk.is_p2wpkh() {
+        if input.witness_script.is_some() {
+            return Err(can());
+        }
+        if let Some(rs) = input.redeem_script.as_deref() {
+            if rs != spk.as_script() {
+                return Err("redeem script does not match the scriptPubKey".into());
+            }
+        }
+    } else {
+        return Err(can());
+    }
     // bitcoinjs getScriptFromInput
     let is_p2sh = input.redeem_script.is_some();
     let is_p2wsh = input.witness_script.is_some();
@@ -325,13 +389,11 @@ fn finalize_input(psbt: &mut Psbt, i: usize) -> R<()> {
         .witness_script
         .clone()
         .or_else(|| input.redeem_script.clone())
-        .or(prev_spk)
-        .ok_or_else(|| format!("No script found for input #{i}"))?;
+        .unwrap_or(spk);
     let is_segwit = is_p2wsh || script.is_p2wpkh();
     if !is_segwit {
-        return Err(format!("Can not finalize input #{i}"));
+        return Err(can());
     }
-    let can = || format!("Can not finalize input #{i}");
     let mut stack: Vec<Vec<u8>> = Vec::new();
     if script.is_p2wpkh() {
         if input.partial_sigs.len() > 1 {
@@ -401,16 +463,40 @@ fn extract(psbt: &Psbt) -> R<String> {
             tx.input[i].witness = w.clone();
         }
         let value = match (&input.witness_utxo, &input.non_witness_utxo) {
-            (Some(o), _) => o.value.to_sat(),
-            (None, Some(prev)) => prev
-                .output
-                .get(tx.input[i].previous_output.vout as usize)
-                .map_or(0, |o| o.value.to_sat()),
-            (None, None) => 0,
+            (Some(w), Some(prev)) => {
+                if prev.compute_txid() != tx.input[i].previous_output.txid {
+                    return Err("non_witness_utxo txid mismatch".into());
+                }
+                let out = prev
+                    .output
+                    .get(tx.input[i].previous_output.vout as usize)
+                    .ok_or_else(|| "non_witness_utxo vout out of range".to_string())?;
+                if out != w {
+                    return Err("witness_utxo does not match non_witness_utxo".into());
+                }
+                w.value.to_sat()
+            }
+            (Some(o), None) => o.value.to_sat(),
+            (None, Some(prev)) => {
+                if prev.compute_txid() != tx.input[i].previous_output.txid {
+                    return Err("non_witness_utxo txid mismatch".into());
+                }
+                prev.output
+                    .get(tx.input[i].previous_output.vout as usize)
+                    .ok_or_else(|| "non_witness_utxo vout out of range".to_string())?
+                    .value
+                    .to_sat()
+            }
+            (None, None) => return Err("input UTXO missing".into()),
         };
-        total_in = total_in.saturating_add(value);
+        total_in = total_in
+            .checked_add(value)
+            .ok_or_else(|| "Input amount overflow".to_string())?;
     }
-    let total_out: u64 = tx.output.iter().map(|o| o.value.to_sat()).sum();
+    let total_out: u64 = tx.output.iter().try_fold(0u64, |acc, o| {
+        acc.checked_add(o.value.to_sat())
+            .ok_or_else(|| "Output amount overflow".to_string())
+    })?;
     let fee = total_in
         .checked_sub(total_out)
         .ok_or("Outputs are spending more than Inputs")?;

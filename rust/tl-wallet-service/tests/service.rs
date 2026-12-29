@@ -874,12 +874,18 @@ fn logout_routes_and_stop_wallet_node_clear_the_key_backend() {
 fn signrawtransaction_takes_no_private_keys_from_the_page() {
     let mut f = fixture();
     start_node(&mut f);
+    f.node.script("gettxout", json!({"value": 0.01}));
     f.node
         .script("signrawtransaction", json!({"hex": "00", "complete": true}));
+    let raw = spend_hex(940_000);
+    // Private keys, caller-supplied prevtxs, and non-ALL sighashes are all refused.
     for params in [
-        json!(["00", [], ["L1key"]]),
-        json!(["00", [], "L1key"]),
-        json!(["00", [], [5]]),
+        json!([raw.clone(), [], ["L1key"]]),
+        json!([raw.clone(), [], "L1key"]),
+        json!([raw.clone(), [], [5]]),
+        json!([raw.clone(), [{"txid": txid(1), "vout": 0}]]),
+        json!([raw.clone(), [], null, "NONE|ANYONECANPAY"]),
+        json!([raw.clone(), [], null, "NONE"]),
     ] {
         let r = call(
             &mut f,
@@ -888,21 +894,41 @@ fn signrawtransaction_takes_no_private_keys_from_the_page() {
         );
         assert_eq!(r.status, 403, "{params}");
     }
+    // Excessive fee is refused by the sign guard even on legacy signrawtransaction.
+    let high_fee = spend_hex(800_000);
+    let r = call(
+        &mut f,
+        "/api/rpc-call",
+        json!({"method":"signrawtransaction","params":[high_fee]}),
+    );
+    assert_eq!(r.status, 500);
+    assert!(r.body["error"].as_str().unwrap().contains("sign guard"));
     assert_eq!(f.node.calls_of("signrawtransaction"), 0);
-    // the empty placeholders FE-speed sends, and a call without keys, still go through
+    // The empty placeholders FE-speed sends, and a valid guarded call without keys, pass.
     for params in [
-        json!(["00"]),
-        json!(["00", [], [""]]),
-        json!(["00", [], null]),
+        json!([raw.clone()]),
+        json!([raw.clone(), [], [""]]),
+        json!([raw.clone(), [], null]),
+        json!([raw.clone(), [], null, "ALL"]),
     ] {
         let r = call(
             &mut f,
             "/api/rpc-call",
             json!({"method":"signrawtransaction","params":params}),
         );
-        assert_eq!(r.status, 200, "{params}");
+        assert_eq!(r.status, 200, "{params}: {:?}", r.body);
     }
-    assert_eq!(f.node.calls_of("signrawtransaction"), 3);
+    assert_eq!(f.node.calls_of("signrawtransaction"), 4);
+
+    // Path-traversal wallet labels are rejected.
+    for bad_wallet in ["..", ".", "../other", "a/b", "a\\b"] {
+        let r = call(
+            &mut f,
+            "/api/rpc-call",
+            json!({"method": "getwalletinfo", "params": [], "walletLabel": bad_wallet}),
+        );
+        assert_eq!(r.status, 500, "{bad_wallet}");
+    }
 }
 
 #[test]

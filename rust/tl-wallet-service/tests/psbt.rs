@@ -328,3 +328,79 @@ fn guard_psbt_checks_witness_amounts_against_the_chain() {
     ));
     assert_eq!(psbt_input_count(&p).unwrap(), 2);
 }
+
+#[test]
+fn guards_reject_duplicate_inputs_bad_sighash_non_segwit_utxo_and_burning_op_return() {
+    let u = funded(1, 0, 1_000_000, G);
+    let chain = || Chain(vec![u.clone()]);
+
+    // Duplicate outpoint in raw transaction must be rejected by guard_sign.
+    let dup_raw = tx(&[(1, 0), (1, 0)], vec![out(p2wpkh_spk(G2), 1_900_000)]);
+    assert_eq!(
+        guard_sign(
+            &tx_to_hex(&dup_raw),
+            std::slice::from_ref(&u),
+            &mut chain(),
+            sat(200_000),
+        ),
+        Err(PsbtError::DuplicateInput)
+    );
+
+    // Duplicate outpoint in PSBT must be rejected by guard_psbt.
+    let mut dup_psbt = bitcoin::psbt::Psbt::from_unsigned_tx(dup_raw).unwrap();
+    let wutxo = out(p2wpkh_spk(G), 1_000_000);
+    dup_psbt.inputs[0].witness_utxo = Some(wutxo.clone());
+    dup_psbt.inputs[1].witness_utxo = Some(wutxo.clone());
+    assert_eq!(
+        guard_psbt(&hex(&dup_psbt.serialize()), &mut chain(), sat(200_000)),
+        Err(PsbtError::DuplicateInput)
+    );
+
+    // Non-SIGHASH_ALL sighash_type must be rejected by guard_psbt.
+    let base_tx = tx(&[(1, 0)], vec![out(p2wpkh_spk(G2), 950_000)]);
+    let mut bad_sh = bitcoin::psbt::Psbt::from_unsigned_tx(base_tx.clone()).unwrap();
+    bad_sh.inputs[0].witness_utxo = Some(wutxo.clone());
+    bad_sh.inputs[0].sighash_type = Some(bitcoin::psbt::PsbtSighashType::from_u32(0x82)); // NONE|ANYONECANPAY
+    assert_eq!(
+        guard_psbt(&hex(&bad_sh.serialize()), &mut chain(), sat(100_000)),
+        Err(PsbtError::BadSighashType(0))
+    );
+
+    // Legacy P2PKH witness_utxo without non_witness_utxo must be rejected.
+    let p2pkh_spk = ScriptBuf::new_p2pkh(&PublicKey::from_str(G).unwrap().pubkey_hash());
+    let mut legacy_only = bitcoin::psbt::Psbt::from_unsigned_tx(base_tx.clone()).unwrap();
+    legacy_only.inputs[0].witness_utxo = Some(out(p2pkh_spk, 1_000_000));
+    assert_eq!(
+        guard_psbt(&hex(&legacy_only.serialize()), &mut chain(), sat(100_000)),
+        Err(PsbtError::NonSegwitInput(0))
+    );
+
+    // Conflicting non_witness_utxo and witness_utxo must be rejected.
+    let mut mismatch = bitcoin::psbt::Psbt::from_unsigned_tx(base_tx).unwrap();
+    mismatch.inputs[0].witness_utxo = Some(wutxo);
+    mismatch.inputs[0].non_witness_utxo = Some(tx(&[(9, 0)], vec![out(p2wpkh_spk(G), 1_000_000)]));
+    assert_eq!(
+        guard_psbt(&hex(&mismatch.serialize()), &mut chain(), sat(100_000)),
+        Err(PsbtError::UtxoMismatch(0))
+    );
+
+    // Non-zero value on OP_RETURN carrier in trade PSBT must be rejected.
+    let channel = funded(4, 1, 3_600, G3);
+    let buyer = funded(1, 0, 1_000_000, G);
+    let exp = trade_expectation(channel.clone(), G2);
+    let burn_tx = tx(
+        &[(4, 1), (1, 0)],
+        vec![
+            out(p2wpkh_spk(G2), 3_600),
+            out(p2wpkh_spk(G), 800_000),
+            out(op_return(b"tl-trade-v1"), 100_000),
+        ],
+    );
+    let mut burn_psbt = bitcoin::psbt::Psbt::from_unsigned_tx(burn_tx).unwrap();
+    burn_psbt.inputs[0].witness_utxo = Some(out(p2wpkh_spk(G3), 3_600));
+    burn_psbt.inputs[1].witness_utxo = Some(out(p2wpkh_spk(G), 1_000_000));
+    assert_eq!(
+        check_trade_psbt(&hex(&burn_psbt.serialize()), &exp),
+        Err(PsbtError::PayloadMismatch)
+    );
+}

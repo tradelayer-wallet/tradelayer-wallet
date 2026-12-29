@@ -348,7 +348,9 @@ pub struct BlockEvent {
 impl SyncState {
     /// `isAbleToRpc && headerBlock && lastBlock + 1 >= headerBlock`.
     pub fn is_synced(&self) -> bool {
-        self.is_able_to_rpc && self.header_block > 0 && self.last_block + 1 >= self.header_block
+        self.is_able_to_rpc
+            && self.header_block > 0
+            && self.last_block.saturating_add(1) >= self.header_block
     }
 
     /// socket `new-block`.
