@@ -851,7 +851,14 @@ impl WalletService {
     fn max_fee(approved: Option<Amount>, n_inputs: usize) -> Result<Amount, String> {
         match approved {
             Some(a) => Ok(a),
-            None => fee_for_inputs(n_inputs).map_err(|e| e.to_string()),
+            None => {
+                let f = fee_for_inputs(n_inputs).map_err(|e| e.to_string())?;
+                if f.sat() > ABSOLUTE_MAX_FEE_SAT {
+                    Err("default fee ceiling exceeded".into())
+                } else {
+                    Ok(f)
+                }
+            }
         }
     }
 

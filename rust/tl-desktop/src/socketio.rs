@@ -509,7 +509,7 @@ impl Engine {
         let Some(i) = self.find(sid) else {
             return done(SioResponse::error(400, 1, "Session ID unknown", origin));
         };
-        let deadline_ms = now + self.cfg.ping_interval_ms;
+        let deadline_ms = now.saturating_add(self.cfg.ping_interval_ms);
         let s = &mut self.sessions[i];
         s.last_seen_ms = now;
         if s.pending.is_some() {
@@ -847,18 +847,18 @@ impl Engine {
             if s.ns_connected && !s.probe_inflight && s.next_probe_ms <= now {
                 s.probe_inflight = true;
                 s.probe_sent_ms = now;
-                s.next_probe_ms = now + interval;
+                s.next_probe_ms = now.saturating_add(interval);
                 out.probes.push(s.sid.clone());
             }
             let mut wake = match &s.pending {
                 Some(p) => p.deadline_ms,
-                None => s.last_seen_ms + expiry + 1,
+                None => s.last_seen_ms.saturating_add(expiry).saturating_add(1),
             };
             if s.ns_connected && !s.probe_inflight {
                 wake = wake.min(s.next_probe_ms);
             }
             if s.probe_inflight {
-                wake = wake.min(s.probe_sent_ms + PROBE_STUCK_MS + 1);
+                wake = wake.min(s.probe_sent_ms.saturating_add(PROBE_STUCK_MS).saturating_add(1));
             }
             out.next_wake_ms = Some(out.next_wake_ms.map_or(wake, |w| w.min(wake)));
             i += 1;

@@ -973,22 +973,15 @@ impl WalletService {
         if method == "dumpprivkey" {
             return dumpprivkey_handle(&params);
         }
-        // The swapper signs its commit and trade transactions with the node wallet through
-        // `rpc-call`; the call runs behind the same guard as `sign-tx` (inputs bound to the
-        // chain, fee bound) instead of reaching the node directly.
-        if method == "signrawtransactionwithwallet" {
-            return self.sign_with_wallet(b, &params);
+        // The swapper and legacy UI sign transactions with the node wallet through `rpc-call`;
+        // both `signrawtransactionwithwallet` and legacy `signrawtransaction` run behind the same
+        // sign guard as `sign-tx` (inputs bound to the chain, fee bound, no caller prevtxs, no
+        // private keys, SIGHASH_ALL only) instead of reaching the node directly.
+        if method == "signrawtransactionwithwallet" || method == "signrawtransaction" {
+            return self.sign_with_wallet(method, b, &params);
         }
         if let Err(d) = self.gate.check_rpc(method, params.len()) {
             return Ok(fail(d.status(), format!("rpc method denied: {d:?}")));
-        }
-        // The legacy `signrawtransaction` takes private keys as its third parameter. The page
-        // never supplies keys to the node: only the empty placeholders FE-speed sends pass.
-        if method == "signrawtransaction" && has_key_params(&params) {
-            return Ok(fail(
-                403,
-                "rpc method denied: private keys are not accepted",
-            ));
         }
         if PROTOCOL_QUERIES.contains(&method) && self.listener.is_some() {
             return Ok(self.protocol_query(method, &params));
@@ -1011,14 +1004,53 @@ impl WalletService {
         Ok(outcome_reply(outcome))
     }
 
-    /// `rpc-call` of `signrawtransactionwithwallet [rawtx]`. The inputs come from the chain
-    /// (`gettxout`, mempool included), not from the page, and go through `guard_sign` with the
-    /// default fee ceiling before the node wallet signs. The page cannot pass `prevtxs` or a
-    /// sighash type: only the one-parameter form FE-speed uses is served.
-    fn sign_with_wallet(&mut self, b: &Value, params: &[Value]) -> Result<(u16, Value), String> {
-        let rawtx = match params {
-            [Value::String(r)] => r.as_str(),
-            _ => return Ok(fail(403, "rpc method denied: only [rawtx] is accepted")),
+    /// `rpc-call` of `signrawtransactionwithwallet [rawtx]` or legacy `signrawtransaction`. The
+    /// inputs come from the chain (`gettxout`, mempool included), not from the page, and go
+    /// through `guard_sign` with the default fee ceiling before the node wallet signs. The page
+    /// cannot supply `prevtxs`, private keys, or a non-`ALL` sighash type.
+    fn sign_with_wallet(
+        &mut self,
+        method: &str,
+        b: &Value,
+        params: &[Value],
+    ) -> Result<(u16, Value), String> {
+        let rawtx = if method == "signrawtransactionwithwallet" {
+            match params {
+                [Value::String(r)] => r.as_str(),
+                _ => return Ok(fail(403, "rpc method denied: only [rawtx] is accepted")),
+            }
+        } else {
+            if params.is_empty() || params.len() > 4 {
+                return Ok(fail(
+                    403,
+                    "rpc method denied: invalid signrawtransaction params",
+                ));
+            }
+            let Some(r) = params[0].as_str() else {
+                return Ok(fail(403, "rpc method denied: rawtx must be a string"));
+            };
+            match params.get(1) {
+                None | Some(Value::Null) => {}
+                Some(Value::Array(a)) if a.is_empty() => {}
+                _ => return Ok(fail(403, "rpc method denied: prevtxs are not accepted")),
+            }
+            if has_key_params(params) {
+                return Ok(fail(
+                    403,
+                    "rpc method denied: private keys are not accepted",
+                ));
+            }
+            match params.get(3) {
+                None | Some(Value::Null) => {}
+                Some(Value::String(s)) if s == "ALL" => {}
+                _ => {
+                    return Ok(fail(
+                        403,
+                        "rpc method denied: only SIGHASH_ALL is accepted",
+                    ))
+                }
+            }
+            r
         };
         let tx = decode_tx(rawtx).map_err(|e| format!("sign guard: {e}"))?;
         let wallet = wallet_name(b)?;
@@ -1055,11 +1087,14 @@ impl WalletService {
             });
         }
         let max_fee = fee_for_inputs(inputs.len()).map_err(|e| e.to_string())?;
+        if max_fee.sat() > crate::service::ABSOLUTE_MAX_FEE_SAT {
+            return Err("sign guard: default fee ceiling exceeded".into());
+        }
         guard_sign(rawtx, &inputs, &mut ChainView(&inputs), max_fee)
             .map_err(|e| format!("sign guard: {e}"))?;
         let outcome = match &wallet {
-            Some(w) => node.call_wallet(w, "signrawtransactionwithwallet", params),
-            None => node.call_detailed("signrawtransactionwithwallet", params),
+            Some(w) => node.call_wallet(w, method, params),
+            None => node.call_detailed(method, params),
         };
         Ok(outcome_reply(outcome))
     }
@@ -1248,7 +1283,12 @@ fn wallet_name(b: &Value) -> Result<Option<String>, String> {
                 if s.is_empty() {
                     continue;
                 }
-                if s.len() > 128 || s.chars().any(char::is_control) {
+                if s.len() > 128
+                    || s == "."
+                    || s == ".."
+                    || s.contains(['/', '\\'])
+                    || s.chars().any(char::is_control)
+                {
                     return Err("walletLabel malformed".into());
                 }
                 return Ok(Some(s));

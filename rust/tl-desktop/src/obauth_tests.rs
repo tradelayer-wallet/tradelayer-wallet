@@ -923,6 +923,33 @@ fn malformed_challenges_are_refused_before_anything_is_signed() {
             json!({"nonce": "abc", "message": "abc\u{0}"}).to_string(),
             "the challenge is malformed",
         ),
+        // Arbitrary non-prefixed message (signing oracle attempt) with valid 32-hex nonce.
+        (
+            json!({
+                "nonce": "0123456789abcdef0123456789abcdef",
+                "message": "Withdraw 10 BTC\nnonce=0123456789abcdef0123456789abcdef"
+            })
+            .to_string(),
+            "the challenge is malformed",
+        ),
+        // Short nonce (< 16 chars) even with expected prefix.
+        (
+            json!({
+                "nonce": "short",
+                "message": "TradeLayer session authentication\nnonce=short\nexpires=1"
+            })
+            .to_string(),
+            "the challenge is malformed",
+        ),
+        // Control character (\r) inside challenge message.
+        (
+            json!({
+                "nonce": "0123456789abcdef0123456789abcdef",
+                "message": "TradeLayer session authentication\nnonce=0123456789abcdef0123456789abcdef\r\nexpires=1"
+            })
+            .to_string(),
+            "the challenge is malformed",
+        ),
     ] {
         let h: Handler = Arc::new(move |_| Resp {
             status: 200,
@@ -1007,4 +1034,21 @@ fn the_hub_counts_logouts() {
     hub.forget_all();
     assert_eq!(hub.epoch(), 2);
     assert_eq!(hub.timing(), AuthTiming::default());
+}
+
+#[test]
+fn scrub_tokens_strips_nested_objects_and_arrays() {
+    let mut v = json!({
+        "token": "top",
+        "nested": { "sessionToken": "mid", "keep": 1 },
+        "arr": [ { "token": "in-arr", "ok": true } ]
+    });
+    scrub_tokens(&mut v);
+    assert_eq!(
+        v,
+        json!({
+            "nested": { "keep": 1 },
+            "arr": [ { "ok": true } ]
+        })
+    );
 }

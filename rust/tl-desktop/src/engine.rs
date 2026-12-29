@@ -274,16 +274,42 @@ pub fn validate_with_listener(
     if args.len() > MAX_ENGINE_ARGS || args.iter().any(|a| a.len() > MAX_ENGINE_ARG_BYTES) {
         return Err("config: tl_engine_args too long".into());
     }
-    if args.iter().any(|a| a == "--allow-nonloopback") {
+    if args
+        .iter()
+        .any(|a| a == "--allow-nonloopback" || a.starts_with("--allow-nonloopback="))
+    {
         return Err("config: tl_engine_args must not contain --allow-nonloopback".into());
     }
-    if let Some(i) = args.iter().position(|a| a == "--bind") {
-        let want = bind_authority(&url).map_err(|e| format!("config: tl_engine_url: {e}"))?;
-        if args.get(i + 1).map(String::as_str) != Some(want.as_str()) {
-            return Err(format!(
-                "config: tl_engine_args --bind must be {want} (the tl_engine_url authority)"
-            ));
+    let want = bind_authority(&url).map_err(|e| format!("config: tl_engine_url: {e}"))?;
+    let mut seen_bind = false;
+    let mut idx = 0;
+    while idx < args.len() {
+        let a = &args[idx];
+        if a == "--bind" {
+            if seen_bind {
+                return Err("config: tl_engine_args must not repeat --bind".into());
+            }
+            seen_bind = true;
+            if args.get(idx + 1).map(String::as_str) != Some(want.as_str()) {
+                return Err(format!(
+                    "config: tl_engine_args --bind must be {want} (the tl_engine_url authority)"
+                ));
+            }
+            idx += 2;
+            continue;
         }
+        if let Some(val) = a.strip_prefix("--bind=") {
+            if seen_bind {
+                return Err("config: tl_engine_args must not repeat --bind".into());
+            }
+            seen_bind = true;
+            if val != want {
+                return Err(format!(
+                    "config: tl_engine_args --bind must be {want} (the tl_engine_url authority)"
+                ));
+            }
+        }
+        idx += 1;
     }
     Ok(EngineSettings {
         engine,
@@ -1306,18 +1332,49 @@ mod tests {
                 Some("tradelayer-rust"),
                 None,
                 Some(&cmd),
+                &["--allow-nonloopback=true"],
+            ),
+            raw(
+                Some("tradelayer-rust"),
+                None,
+                Some(&cmd),
                 &["--bind", "127.0.0.1:9999"],
+            ),
+            raw(
+                Some("tradelayer-rust"),
+                None,
+                Some(&cmd),
+                &["--bind=0.0.0.0:7360"],
+            ),
+            raw(
+                Some("tradelayer-rust"),
+                None,
+                Some(&cmd),
+                &["--bind", "127.0.0.1:7360", "--bind", "0.0.0.0:7360"],
+            ),
+            raw(
+                Some("tradelayer-rust"),
+                None,
+                Some(&cmd),
+                &["--bind", "127.0.0.1:7360", "--bind=0.0.0.0:7360"],
             ),
             raw(Some("tradelayer-rust"), None, Some(&cmd), &["--bind"]),
         ] {
             assert!(validate(bad).is_err());
         }
-        // a --bind equal to the url authority is accepted
+        // a --bind equal to the url authority is accepted (both split and = forms)
         assert!(validate(raw(
             Some("tradelayer-rust"),
             None,
             Some(&cmd),
             &["--bind", "127.0.0.1:7360"]
+        ))
+        .is_ok());
+        assert!(validate(raw(
+            Some("tradelayer-rust"),
+            None,
+            Some(&cmd),
+            &["--bind=127.0.0.1:7360"]
         ))
         .is_ok());
     }

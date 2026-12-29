@@ -42,6 +42,7 @@
 //! wallet those calls see. When `start-wallet-node` replaces the connection or `stop-wallet-node`
 //! drops it, the signer's weak handle expires with it.
 
+use bitcoin::bech32::{segwit, Hrp};
 use bitcoin::bip32::{DerivationPath, Fingerprint};
 use bitcoin::hashes::{hash160, Hash};
 use bitcoin::psbt::Psbt;
@@ -247,12 +248,33 @@ impl SignBackend for NodeWalletSigner {
             let mut psbt = Psbt::deserialize(&raw).map_err(|e| format!("psbt: {e}"))?;
             let mut views = Vec::with_capacity(psbt.inputs.len());
             for (i, pi) in psbt.inputs.iter().enumerate() {
-                let spk = pi
-                    .witness_utxo
-                    .as_ref()
-                    .map(|o| o.script_pubkey.clone())
-                    .ok_or_else(|| format!("input {i} has no witness UTXO"))?;
-                views.push((spk, pi.redeem_script.clone(), pi.witness_script.clone()));
+                let txin = &psbt.unsigned_tx.input[i];
+                let utxo = if let Some(prev) = &pi.non_witness_utxo {
+                    if prev.compute_txid() != txin.previous_output.txid {
+                        return Err(format!("input {i}: non_witness_utxo txid mismatch"));
+                    }
+                    let out = prev
+                        .output
+                        .get(txin.previous_output.vout as usize)
+                        .ok_or_else(|| format!("input {i}: non_witness_utxo vout out of range"))?;
+                    if let Some(w) = &pi.witness_utxo {
+                        if w != out {
+                            return Err(format!(
+                                "input {i}: witness_utxo does not match non_witness_utxo"
+                            ));
+                        }
+                    }
+                    out
+                } else {
+                    pi.witness_utxo
+                        .as_ref()
+                        .ok_or_else(|| format!("input {i} has no witness UTXO"))?
+                };
+                views.push((
+                    utxo.script_pubkey.clone(),
+                    pi.redeem_script.clone(),
+                    pi.witness_script.clone(),
+                ));
             }
             self.check_scope(&scope, &views)?;
             hinted = add_key_origin_hints(&mut psbt, &scope);
@@ -353,6 +375,48 @@ fn script_pushes_key(key: &[u8], script: &Script) -> bool {
         .any(|i| matches!(i, Instruction::PushBytes(p) if p.as_bytes() == key))
 }
 
+/// Only return scripts that `spk` cryptographically commits to:
+/// * `redeem` iff `spk` is `P2SH(redeem)`;
+/// * `witness` iff `spk` is `P2WSH(witness)`, or `spk` is `P2SH(P2WSH(witness))` (matching
+///   `redeem` when supplied, or directly in `sign_tx` where `prevtxs` passes `witnessScript`).
+fn verified_scripts<'a>(
+    spk: &Script,
+    redeem: Option<&'a Script>,
+    witness: Option<&'a Script>,
+) -> Vec<&'a Script> {
+    let mut out = Vec::new();
+    let verified_redeem =
+        redeem.filter(|r| spk.is_p2sh() && ScriptBuf::new_p2sh(&r.script_hash()).as_script() == spk);
+    if let Some(r) = verified_redeem {
+        out.push(r);
+    }
+    if let Some(w) = witness {
+        let p2wsh = ScriptBuf::new_p2wsh(&w.wscript_hash());
+        let matches = (spk.is_p2wsh() && p2wsh.as_script() == spk)
+            || (spk.is_p2sh()
+                && ScriptBuf::new_p2sh(&p2wsh.script_hash()).as_script() == spk
+                && verified_redeem.is_none_or(|r| r == p2wsh.as_script()));
+        if matches {
+            out.push(w);
+        }
+    }
+    out
+}
+
+/// Encode `spk` to the node's address format for `getaddressinfo`, including Taproot (P2TR).
+fn encode_script_for_node(network: Network, spk: &Script) -> Option<String> {
+    if let Ok(a) = Address::from_script(network, spk).and_then(|a| a.encode()) {
+        return Some(a);
+    }
+    if spk.is_p2tr() {
+        let hrp_str = network.params().bech32_hrp?;
+        let hrp = Hrp::parse(hrp_str).ok()?;
+        let program = spk.as_bytes().get(2..34)?;
+        return segwit::encode_v1(hrp, program).ok();
+    }
+    None
+}
+
 /// Adds the key-origin entry a descriptor wallet needs to recognise its key inside a witness
 /// script it never imported. Without origin data nothing is added and `inputs` stays empty.
 fn add_key_origin_hints(psbt: &mut Psbt, scope: &Scope) -> Hinted {
@@ -364,10 +428,18 @@ fn add_key_origin_hints(psbt: &mut Psbt, scope: &Scope) -> Hinted {
         ..Hinted::default()
     };
     for (i, pi) in psbt.inputs.iter_mut().enumerate() {
-        let holds_key = [&pi.witness_script, &pi.redeem_script]
-            .into_iter()
-            .flatten()
-            .any(|s| script_pushes_key(raw, s));
+        let spk = pi.witness_utxo.as_ref().map(|o| &o.script_pubkey).or_else(|| {
+            pi.non_witness_utxo.as_ref().and_then(|prev| {
+                prev.output
+                    .get(psbt.unsigned_tx.input[i].previous_output.vout as usize)
+                    .map(|o| &o.script_pubkey)
+            })
+        });
+        let holds_key = spk.is_some_and(|spk| {
+            verified_scripts(spk, pi.redeem_script.as_deref(), pi.witness_script.as_deref())
+                .into_iter()
+                .any(|s| script_pushes_key(raw, s))
+        });
         if !holds_key {
             continue;
         }
@@ -468,22 +540,22 @@ impl NodeWalletSigner {
         for (i, (spk, redeem, witness)) in inputs.iter().enumerate() {
             let belongs = *spk == scope.script
                 || scope.pubkey.as_deref().is_some_and(|k| {
-                    [redeem, witness]
+                    verified_scripts(spk, redeem.as_deref(), witness.as_deref())
                         .into_iter()
-                        .flatten()
                         .any(|s| script_has_key(k, s))
                 });
             if belongs {
                 own += 1;
                 continue;
             }
-            if let Ok(a) = Address::from_script(scope.network, spk).and_then(|a| a.encode()) {
-                let info = self.node.call("getaddressinfo", &[json!(a)])?;
-                if flag(&info, "ismine") {
-                    return Err(format!(
-                        "input {i} belongs to another address of the node wallet"
-                    ));
-                }
+            let addr = encode_script_for_node(scope.network, spk).ok_or_else(|| {
+                format!("input {i} has an unsupported script that cannot be verified against the node wallet")
+            })?;
+            let info = self.node.call("getaddressinfo", &[json!(addr)])?;
+            if flag(&info, "ismine") {
+                return Err(format!(
+                    "input {i} belongs to another address of the node wallet"
+                ));
             }
         }
         if own == 0 {

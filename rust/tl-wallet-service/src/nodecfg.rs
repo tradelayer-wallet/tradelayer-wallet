@@ -40,12 +40,23 @@ fn safe_token(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_graphic() && b != b'#')
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NewConfig {
     pub username: String,
     pub password: String,
     pub port: u16,
     pub path: Option<String>,
+}
+
+impl std::fmt::Debug for NewConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewConfig")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("port", &self.port)
+            .field("path", &self.path)
+            .finish()
+    }
 }
 
 pub fn validate_path(p: &str) -> Result<(), CfgError> {
@@ -113,12 +124,23 @@ pub fn parse_conf(text: &str) -> BTreeMap<String, String> {
     m
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RpcEndpoint {
     pub user: String,
     pub password: String,
     pub host: String,
     pub port: u16,
+}
+
+impl std::fmt::Debug for RpcEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RpcEndpoint")
+            .field("user", &self.user)
+            .field("password", &"<redacted>")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .finish()
+    }
 }
 
 /// Default RPC ports exactly as in the legacy code (`rpcport ? rpcport : isTestnet ? 18332 : 8332`).
@@ -136,7 +158,11 @@ pub fn rpc_endpoint(
         .get("rpcpassword")
         .ok_or(CfgError::Missing("rpcpassword"))?;
     let port = match conf.get("rpcport") {
-        Some(p) => p.parse::<u16>().map_err(|_| CfgError::BadPort)?,
+        Some(p) => p
+            .parse::<u16>()
+            .ok()
+            .filter(|n| *n >= 1)
+            .ok_or(CfgError::BadPort)?,
         None if testnet => LEGACY_DEFAULT_TESTNET_PORT,
         None => LEGACY_DEFAULT_PORT,
     };
@@ -200,6 +226,20 @@ pub struct Endpoint {
     pub host: String,
 }
 
+fn parse_endpoint_port(p: &str) -> Result<u16, CfgError> {
+    if p.is_empty()
+        || p.len() > 5
+        || (p.len() > 1 && p.starts_with('0'))
+        || !p.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(CfgError::BadUrl);
+    }
+    p.parse::<u16>()
+        .ok()
+        .filter(|n| *n >= 1)
+        .ok_or(CfgError::BadUrl)
+}
+
 /// `https://host[:port][/path]` where host is allowlisted, or `http://` to a loopback host.
 /// No userinfo, no query/fragment, no control characters.
 pub fn validate_endpoint(url: &str, allowed_hosts: &[String]) -> Result<Endpoint, CfgError> {
@@ -212,21 +252,46 @@ pub fn validate_endpoint(url: &str, allowed_hosts: &[String]) -> Result<Endpoint
     }
     let authority = rest.split('/').next().unwrap_or("");
     let host = if let Some(stripped) = authority.strip_prefix('[') {
-        let (h, _) = stripped.split_once(']').ok_or(CfgError::BadUrl)?;
+        let (h, after) = stripped.split_once(']').ok_or(CfgError::BadUrl)?;
+        if let Some(port_str) = after.strip_prefix(':') {
+            parse_endpoint_port(port_str)?;
+        } else if !after.is_empty() {
+            return Err(CfgError::BadUrl);
+        }
+        if h.is_empty() || !h.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
+            return Err(CfgError::BadUrl);
+        }
         h
     } else {
-        authority.split(':').next().unwrap_or("")
+        if authority.contains(['[', ']']) {
+            return Err(CfgError::BadUrl);
+        }
+        let h = match authority.split_once(':') {
+            Some((h, port_str)) => {
+                parse_endpoint_port(port_str)?;
+                h
+            }
+            None => authority,
+        };
+        if h.is_empty()
+            || h.starts_with('.')
+            || h.ends_with('.')
+            || h.contains("..")
+            || !h
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return Err(CfgError::BadUrl);
+        }
+        h
     };
-    if host.is_empty() {
-        return Err(CfgError::BadUrl);
-    }
-    let loopback = matches!(host, "localhost" | "127.0.0.1" | "::1");
+    let host_lc = host.to_ascii_lowercase();
+    let loopback = matches!(host_lc.as_str(), "localhost" | "127.0.0.1" | "::1");
     match scheme {
         "https" => {}
         "http" if loopback => {}
         _ => return Err(CfgError::BadUrl),
     }
-    let host_lc = host.to_ascii_lowercase();
     if !loopback
         && !allowed_hosts
             .iter()

@@ -326,3 +326,83 @@ fn a_regtest_node_overrides_the_network_label_for_handle_addresses() {
         .unwrap_err();
     assert!(e.starts_with("handle address:"), "{e}");
 }
+
+#[test]
+fn spoofed_witness_or_redeem_script_cannot_bypass_node_wallet_scope() {
+    let own = p2sh(0x11);
+    let other = p2sh(0x33);
+    let node = node_owning(&own, &[&other]);
+    let (mut s, _keep) = signer(&node);
+    let h = handle_of(&own);
+    let spoof = multisig(&[PK_A, PK_B]);
+
+    // Attacker attaches a witness_script pushing PK_A onto an input whose scriptPubKey is `other`.
+    let p_ws = psbt(&[(own.clone(), None), (other.clone(), Some(spoof.clone()))]);
+    let e = s.sign_psbt(NET, &h, &p_ws).unwrap_err();
+    assert!(e.contains("belongs to another address"), "{e}");
+    assert_eq!(node.calls_of("walletprocesspsbt"), 0);
+
+    // Same attack via sign_tx redeem_script.
+    let inputs = [utxo(1, &own, None), utxo(2, &other, Some(&spoof))];
+    let e = s.sign_tx(NET, "0200raw", &h, &inputs).unwrap_err();
+    assert!(e.contains("belongs to another address"), "{e}");
+    assert_eq!(node.calls_of("signrawtransactionwithwallet"), 0);
+
+    // Same attack via PSBT redeem_script.
+    let mut p_rs = Psbt::deserialize(&hex_to_bytes(&psbt(&[(own.clone(), None), (other.clone(), None)])).unwrap()).unwrap();
+    p_rs.inputs[1].redeem_script = Some(spoof);
+    let e = s
+        .sign_psbt(NET, &h, &bytes_to_hex(&p_rs.serialize()))
+        .unwrap_err();
+    assert!(e.contains("belongs to another address"), "{e}");
+    assert_eq!(node.calls_of("walletprocesspsbt"), 0);
+}
+
+#[test]
+fn taproot_other_wallet_input_and_unsupported_scripts_fail_closed() {
+    let own = p2sh(0x11);
+    let mut taproot_bytes = vec![0x51u8, 0x20];
+    taproot_bytes.extend_from_slice(&[0x55u8; 32]);
+    let taproot_spk = ScriptBuf::from_bytes(taproot_bytes);
+    let taproot_addr = encode_script_for_node(Network::LtcTest, &taproot_spk).unwrap();
+    assert!(taproot_addr.starts_with("tltc1p"), "{taproot_addr}");
+
+    let node = node_owning(&own, &[]);
+    node.0
+        .borrow_mut()
+        .info
+        .insert(taproot_addr, json!({"ismine": true}));
+    let (mut s, _keep) = signer(&node);
+    let h = handle_of(&own);
+
+    // Another wallet address's Taproot UTXO must be caught via getaddressinfo and refused.
+    let p_tr = psbt(&[(own.clone(), None), (taproot_spk, None)]);
+    let e = s.sign_psbt(NET, &h, &p_tr).unwrap_err();
+    assert!(e.contains("belongs to another address"), "{e}");
+    assert_eq!(node.calls_of("walletprocesspsbt"), 0);
+
+    // An unsupported witness version (v2) cannot be checked via getaddressinfo -> fail closed.
+    let mut v2 = vec![0x52u8, 0x20];
+    v2.extend_from_slice(&[0x66u8; 32]);
+    let p_v2 = psbt(&[(own.clone(), None), (ScriptBuf::from_bytes(v2), None)]);
+    let e = s.sign_psbt(NET, &h, &p_v2).unwrap_err();
+    assert!(e.contains("unsupported script"), "{e}");
+    assert_eq!(node.calls_of("walletprocesspsbt"), 0);
+
+    // Conflicting non_witness_utxo and witness_utxo must be refused before signing.
+    let mut p_bad_nwu = Psbt::deserialize(&hex_to_bytes(&psbt(&[(own, None)])).unwrap()).unwrap();
+    p_bad_nwu.inputs[0].non_witness_utxo = Some(bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(1_000_000),
+            script_pubkey: p2sh(0x33),
+        }],
+    });
+    let e = s
+        .sign_psbt(NET, &h, &bytes_to_hex(&p_bad_nwu.serialize()))
+        .unwrap_err();
+    assert!(e.contains("non_witness_utxo"), "{e}");
+    assert_eq!(node.calls_of("walletprocesspsbt"), 0);
+}

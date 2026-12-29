@@ -3953,6 +3953,7 @@ dependencies = [
  "tl-wallet-core",
  "tl-wallet-service",
  "tungstenite",
+ "zeroize",
 ]
 
 [[package]]

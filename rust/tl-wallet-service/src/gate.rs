@@ -87,13 +87,17 @@ impl SessionToken {
 
     /// Constant-time check of a presented hex token.
     pub fn verify(&self, presented: &str) -> bool {
-        let expected = self.to_hex();
+        let mut expected = self.to_hex();
         let (a, b) = (expected.as_bytes(), presented.as_bytes());
-        let mut diff = (a.len() ^ b.len()) as u8;
+        let mut diff: usize = a.len() ^ b.len();
         for (i, x) in a.iter().enumerate() {
             let y = b.get(i).copied().unwrap_or(0);
-            diff |= x.to_ascii_lowercase() ^ y.to_ascii_lowercase();
+            diff |= usize::from(x.to_ascii_lowercase() ^ y.to_ascii_lowercase());
         }
+        // Best-effort clear of the temporary hex buffer before drop.
+        let mut bytes = std::mem::take(&mut expected).into_bytes();
+        bytes.fill(0);
+        std::hint::black_box(&bytes);
         diff == 0
     }
 }
@@ -116,7 +120,6 @@ const EXACT_METHODS: &[&str] = &[
     "sendrawtransaction",
     "listunspent",
     "createrawtransaction",
-    "signrawtransaction",
     "getblockchaininfo",
     "getaddressesbylabel",
     "getaddressinfo",
@@ -127,9 +130,9 @@ const EXACT_METHODS: &[&str] = &[
     "rescanblockchain",
     "abortrescan",
     // FE-speed's `rpcService.rpc(...)` call sites that the list above lacked. Left out on
-    // purpose: dumpprivkey (exports a key) and signrawtransactionwithwallet (signs). `rpc-call`
-    // answers both itself before the node is reached: dumpprivkey with a `tln1:` handle,
-    // signrawtransactionwithwallet through the sign guard (`service::fespeed`).
+    // purpose: dumpprivkey (exports a key), signrawtransactionwithwallet and signrawtransaction
+    // (sign). `rpc-call` answers them itself before the node is reached: dumpprivkey with a
+    // `tln1:` handle, signing calls through the sign guard (`service::fespeed`).
     "getblockcount",
     "getrawtransaction",
     "getrawmempool",

@@ -955,9 +955,14 @@ impl ConfStore for FsConfStore {
         if contents.len() > MAX_CONF_WRITE_BYTES {
             return Err("config too large".into());
         }
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
             .open(p)
             .map_err(|e| format!("cannot create {CONF_NAME}: {}", e.kind()))?;
         f.write_all(contents.as_bytes())

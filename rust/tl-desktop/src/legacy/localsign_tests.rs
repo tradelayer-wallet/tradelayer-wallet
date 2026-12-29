@@ -209,3 +209,96 @@ fn sign_psbt_does_not_sign_twice_or_into_a_finalised_input() {
         "No inputs were signed"
     );
 }
+
+#[test]
+fn extract_rejects_output_sum_overflow_and_mismatched_utxo() {
+    let spk = ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([0x11; 20]));
+    let tx = Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: OutPoint {
+                txid: bitcoin::Txid::from_byte_array([0x22; 32]),
+                vout: 0,
+            },
+            ..Default::default()
+        }],
+        output: vec![
+            TxOut {
+                value: bitcoin::Amount::from_sat(u64::MAX / 2 + 100),
+                script_pubkey: spk.clone(),
+            },
+            TxOut {
+                value: bitcoin::Amount::from_sat(u64::MAX / 2 + 100),
+                script_pubkey: spk.clone(),
+            },
+        ],
+    };
+    let mut psbt = Psbt::from_unsigned_tx(tx).unwrap();
+    psbt.inputs[0].witness_utxo = Some(TxOut {
+        value: bitcoin::Amount::from_sat(1_000_000),
+        script_pubkey: spk,
+    });
+    psbt.inputs[0].final_script_witness = Some(Witness::from_slice(&[vec![1u8], vec![2u8]]));
+    assert_eq!(extract(&psbt).unwrap_err(), "Output amount overflow");
+
+    // Missing UTXO must fail rather than defaulting to 0.
+    let mut no_utxo = psbt.clone();
+    no_utxo.unsigned_tx.output.truncate(1);
+    no_utxo.unsigned_tx.output[0].value = bitcoin::Amount::from_sat(0);
+    no_utxo.inputs[0].witness_utxo = None;
+    assert_eq!(extract(&no_utxo).unwrap_err(), "input UTXO missing");
+}
+
+#[test]
+fn parse_multisig_rejects_duplicate_pubkeys_and_finalize_checks_script_hashes() {
+    let kat = kat();
+    let a = named_key(&kat, "A");
+    let pk_a = a.bitcoin_pubkey();
+    let dup_ms = Builder::new()
+        .push_int(2)
+        .push_key(&pk_a)
+        .push_key(&pk_a)
+        .push_int(2)
+        .push_opcode(OP_CHECKMULTISIG)
+        .into_script();
+    assert!(parse_multisig(&dup_ms).is_none());
+
+    // Mismatched witness_script in finalize_input must fail.
+    let good_ws = Builder::new()
+        .push_int(1)
+        .push_key(&pk_a)
+        .push_int(1)
+        .push_opcode(OP_CHECKMULTISIG)
+        .into_script();
+    let wrong_ws = Builder::new()
+        .push_int(1)
+        .push_key(&named_key(&kat, "B").bitcoin_pubkey())
+        .push_int(1)
+        .push_opcode(OP_CHECKMULTISIG)
+        .into_script();
+    let tx = Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: OutPoint {
+                txid: bitcoin::Txid::from_byte_array([0x33; 32]),
+                vout: 0,
+            },
+            ..Default::default()
+        }],
+        output: vec![TxOut {
+            value: bitcoin::Amount::from_sat(50_000),
+            script_pubkey: ScriptBuf::new_p2wpkh(&a.compressed().wpubkey_hash()),
+        }],
+    };
+    let mut psbt = Psbt::from_unsigned_tx(tx).unwrap();
+    psbt.inputs[0].witness_utxo = Some(TxOut {
+        value: bitcoin::Amount::from_sat(60_000),
+        script_pubkey: ScriptBuf::new_p2wsh(&good_ws.wscript_hash()),
+    });
+    psbt.inputs[0].witness_script = Some(wrong_ws);
+    assert!(finalize_input(&mut psbt, 0)
+        .unwrap_err()
+        .contains("witness script does not match"));
+}

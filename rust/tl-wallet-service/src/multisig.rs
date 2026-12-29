@@ -82,6 +82,9 @@ pub fn compute_multisig_with_hrp(
         bufs.push(arr);
     }
     bufs.sort();
+    if bufs.windows(2).any(|w| w[0] == w[1]) {
+        return Err("duplicate pubkey".into());
+    }
 
     let mut b = Builder::new().push_int(m_int);
     for k in &bufs {
@@ -176,5 +179,9 @@ mod tests {
         assert!(c(json!(1), Some(&json!([bad_point, B])), "LTC").is_err());
         let many: Vec<&str> = vec![A; 17];
         assert!(c(json!(1), Some(&json!(many)), "LTC").is_err());
+        assert_eq!(
+            c(json!(2), Some(&json!([A, A])), "LTC").unwrap_err(),
+            "duplicate pubkey"
+        );
     }
 }
